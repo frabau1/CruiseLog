@@ -13,15 +13,11 @@
 *.prj
 .cruise-log-*
 
-# Local RStudio and publishing settings
-.Rhistory
-.Rproj.user/
-rsconnect/
-.Renviron
-.Rprofile
 .DS_Store
 
 # Generated app data and Python environment
 *.parquet
+*.geoparquet
+.env*
 .venv/
 __pycache__/

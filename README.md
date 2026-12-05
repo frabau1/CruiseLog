@@ -1,94 +1,65 @@
 # Cruise Log
 
-An R Shiny app for browsing cruise itineraries, viewing port visits on a map, and summarizing cruises by ship, line, year, or travel companion.
-
-## Run locally
-
-From the project directory, set up the Python dependencies for the port downloader.
-
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-```
-
-Install the R packages in [requirements-r.txt](requirements-r.txt), then launch Shiny.
-
-```r
-install.packages(readLines("requirements-r.txt"))
-shiny::runApp()
-```
-
-On first launch the app creates the local Parquet tables and downloads the port catalog if it is missing. If the download is unavailable, the log still opens and retries on the next launch. To initialize without starting Shiny, run `Rscript initialize_data.R`. The initializer uses `.venv/bin/python` when present, or `python3` otherwise. Set `CRUISE_LOG_PYTHON` to use a different interpreter.
+A Python Dash app for browsing cruise itineraries, mapping port visits, and summarizing cruises by ship, cruise line, year, or travel companion.
 
 ## Run with Docker
 
-The [Dockerfile](Dockerfile) installs the R and Python packages from [requirements-r.txt](requirements-r.txt) and [requirements.txt](requirements.txt). The [Compose example](compose.yaml) stores all four local Parquet files in the `cruise_data` volume. With Docker and its Compose plugin installed, run this from the project directory.
+With Docker Compose installed, run this from the project directory.
 
 ```sh
 docker compose up -d --build
-docker compose logs -f cruiselog
 ```
 
-Open [Cruise Log](http://localhost:3838). First launch downloads the port catalog if needed. To stop the app and keep your data, run `docker compose down`.
+Open [Cruise Log](http://localhost:3838). The [Dockerfile](Dockerfile) installs [requirements.txt](requirements.txt), and the [Compose example](compose.yaml) keeps the Parquet files in the `cruise_data` volume. Run `docker compose logs -f cruiselog` to follow startup. Stop the app with `docker compose down` to keep the data volume.
 
-To use Docker directly, run these commands instead.
+To use Docker directly, run the following commands. This example uses its own named volume.
 
 ```sh
 docker build -t cruise-log .
 docker run -d --name cruise-log -p 127.0.0.1:3838:3838 \
-  -v cruise_log_data:/data cruise-log
+  -e CRUISE_MANAGE_PASSWORD -v cruise_log_data:/data cruise-log
 ```
 
-The standalone example uses a separate volume called `cruise_log_data`. To import an existing log into the Compose app, run `docker compose cp ./S00_Log.parquet cruiselog:/data/S00_Log.parquet` and then `docker compose restart cruiselog`. The copy replaces the container's log file.
+## Run locally
 
-## Add local data
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python app.py
+```
 
-To upgrade an existing installation, place its compatible local `.RData` files in the project directory. The initializer creates a Parquet copy of each legacy table that has no Parquet counterpart. It preserves the original files and any existing Parquet data. Data files and spreadsheets are ignored by Git.
+Open [Cruise Log](http://localhost:8050). The app creates its missing local Parquet tables on launch and downloads the port catalog if needed. The app still opens offline and retries the download on its next launch. Set `CRUISE_LOG_DATA_DIR` to keep your data in a separate directory.
 
-To start from a spreadsheet, export a CSV with one row per itinerary stop and these headers. Use `YYYY-MM-DD` for dates and a numeric cruise number. Use `At Sea` as the port for sea days. Arrival, departure, stateroom, companions, and notes may be blank.
+## Add cruise records
+
+Keep data files local. If you already have compatible Parquet files, place them in the data directory before starting the app. For Compose, copy a file into the container and restart the app.
+
+```sh
+docker compose cp ./s00_log.parquet cruiselog:/data/s00_log.parquet
+docker compose restart cruiselog
+```
+
+To import from a spreadsheet, export a CSV with one row per itinerary stop and the following headers. Use a numeric cruise number and dates in `YYYY-MM-DD` format. Use `At Sea` for days without a port stop. Arrival, departure, stateroom, companions, and notes are optional.
 
 ```text
 Cruise_Number,Date,Arrive,Depart,Line,Ship,Stateroom,Port,With,Notes
 ```
 
-From R in the project directory, import the CSV to replace the empty log. If the log already contains entries, back it up first.
+Set `CRUISE_MANAGE_PASSWORD` in your shell before starting locally, or in a local `.env` file before running Compose. Unlock **Manage Entries** to import or export CSV, add or edit individual stops, or remove a row. Changes are saved to a separate managed log and appear in the app immediately. The original log file is preserved.
 
-```r
-S00_Log <- readr::read_csv("cruises.csv", col_types = readr::cols(
-  .default = readr::col_character(),
-  Cruise_Number = readr::col_double(),
-  Date = readr::col_date()
-))
-stopifnot(!anyNA(S00_Log$Cruise_Number), !anyNA(S00_Log$Date))
-S00_Log$Date <- as.POSIXct(S00_Log$Date, tz = "UTC")
-S00_Log$Year <- format(S00_Log$Date, "%Y", tz = "UTC")
-S00_Log$ship <- S00_Log$Ship
-nanoparquet::write_parquet(S00_Log, "S00_Log.parquet")
-```
-
-Restart the app after changing the local data. The Cruise Number dropdown shows each entry as `number - ship name`.
+The Cruise Number dropdown and **By Cruise** views show `number - ship name`.
 
 | File | Contents |
 | --- | --- |
-| `S00_Log.parquet` | Cruise itinerary, companions, and notes |
-| `S00_Port_Shapefile.parquet` | Port names, country names, and WGS84 longitude and latitude keyed by the log's `Port` field |
-| `S00_Stub_Ship.parquet` | Optional ship specifications keyed by ship name |
-| `S00_Ship_Meta_Data.parquet` | Optional ship metadata, with `ship`, `Item`, and `Value` columns |
+| `s00_log.parquet` | Base itinerary, companions, and notes |
+| `s00_log_entries.parquet` | Managed itinerary, created when you save changes |
+| `s00_port_shapefile.geoparquet` | Port names, countries, and WGS84 point geometry |
+| `s00_stub_ship.parquet` | Optional ship specifications keyed by ship name |
+| `s00_ship_meta_data.parquet` | Optional ship metadata with `ship`, `Item`, and `Value` columns |
 
-### Download or refresh port locations
+## Refresh port locations
 
-Startup runs the Python downloader when there is no local port catalog to migrate. To run it yourself, use the following commands.
+Run `python download_ports.py --replace` from the project directory to refresh the local catalog. In Compose, run `docker compose exec cruiselog python download_ports.py --output /data/s00_port_shapefile.geoparquet --replace`. Restart the app to use the updated data.
 
-```sh
-.venv/bin/python download_ports.py
-.venv/bin/python download_ports.py --replace  # Replace an existing catalog
-```
-
-The utility downloads point data from an ArcGIS-hosted copy of the [World Port Index](https://msi.nga.mil/Publications/WPI) and writes only the local port Parquet file. Restart the app after refreshing the catalog.
-
-The index covers major ports. It may omit some cruise stops or list them under different names. The map matches the log's `Port` field to the catalog's key in `Port Name, Country` format. To look up the catalog's keys, run this in R.
-
-```r
-ports <- nanoparquet::read_parquet("S00_Port_Shapefile.parquet")
-head(sort(ports$Port))
-```
+The [World Port Index](https://msi.nga.mil/Publications/WPI) covers major ports. The map matches the itinerary's `Port` field to the catalog's `Port Name, Country` key. Some cruise stops may be missing or listed under different names.

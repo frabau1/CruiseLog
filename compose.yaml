@@ -3,6 +3,8 @@ services:
     build: .
     ports:
       - "127.0.0.1:3838:3838"
+    environment:
+      CRUISE_MANAGE_PASSWORD: "${CRUISE_MANAGE_PASSWORD:-}"
     volumes:
       - cruise_data:/data
 
