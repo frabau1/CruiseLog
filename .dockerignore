@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!app.R
+!initialize_data.R
+!download_ports.py
+!requirements.txt
+!requirements-r.txt

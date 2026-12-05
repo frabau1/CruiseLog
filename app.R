@@ -30,12 +30,13 @@ library(RColorBrewer)
 
 # Initialize missing data before loading local logs and reference tables.
 source("initialize_data.R")
-initialize_data()
+data_dir <- Sys.getenv("CRUISE_LOG_DATA_DIR", unset = ".")
+initialize_data(data_dir)
 
-S00_Log <- nanoparquet::read_parquet("S00_Log.parquet")
-S00_Port_Shapefile <- read_port_catalog()
-S00_Stub_Ship <- nanoparquet::read_parquet("S00_Stub_Ship.parquet")
-S00_Ship_Meta_Data <- nanoparquet::read_parquet("S00_Ship_Meta_Data.parquet")
+S00_Log <- nanoparquet::read_parquet(file.path(data_dir, "S00_Log.parquet"))
+S00_Port_Shapefile <- read_port_catalog(data_dir)
+S00_Stub_Ship <- nanoparquet::read_parquet(file.path(data_dir, "S00_Stub_Ship.parquet"))
+S00_Ship_Meta_Data <- nanoparquet::read_parquet(file.path(data_dir, "S00_Ship_Meta_Data.parquet"))
 
 S00_Ship_Meta_Data <- S00_Ship_Meta_Data %>%
   filter(!is.null(Value))

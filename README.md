@@ -11,17 +11,35 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-Install the R packages once, then launch Shiny.
+Install the R packages in [requirements-r.txt](requirements-r.txt), then launch Shiny.
 
 ```r
-install.packages(c(
-  "shiny", "shinythemes", "tidyr", "stringr", "dplyr", "readr",
-  "sf", "tmap", "data.table", "RColorBrewer", "DT", "nanoparquet"
-))
+install.packages(readLines("requirements-r.txt"))
 shiny::runApp()
 ```
 
 On first launch the app creates the local Parquet tables and downloads the port catalog if it is missing. If the download is unavailable, the log still opens and retries on the next launch. To initialize without starting Shiny, run `Rscript initialize_data.R`. The initializer uses `.venv/bin/python` when present, or `python3` otherwise. Set `CRUISE_LOG_PYTHON` to use a different interpreter.
+
+## Run with Docker
+
+The [Dockerfile](Dockerfile) installs the R and Python packages from [requirements-r.txt](requirements-r.txt) and [requirements.txt](requirements.txt). The [Compose example](compose.yaml) stores all four local Parquet files in the `cruise_data` volume. With Docker and its Compose plugin installed, run this from the project directory.
+
+```sh
+docker compose up -d --build
+docker compose logs -f cruiselog
+```
+
+Open [Cruise Log](http://localhost:3838). First launch downloads the port catalog if needed. To stop the app and keep your data, run `docker compose down`.
+
+To use Docker directly, run these commands instead.
+
+```sh
+docker build -t cruise-log .
+docker run -d --name cruise-log -p 127.0.0.1:3838:3838 \
+  -v cruise_log_data:/data cruise-log
+```
+
+The standalone example uses a separate volume called `cruise_log_data`. To import an existing log into the Compose app, run `docker compose cp ./S00_Log.parquet cruiselog:/data/S00_Log.parquet` and then `docker compose restart cruiselog`. The copy replaces the container's log file.
 
 ## Add local data
 

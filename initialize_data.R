@@ -98,4 +98,4 @@ initialize_data <- function(data_dir = ".") {
   initialize_ports(data_dir)
 }
 
-if (sys.nframe() == 0L) initialize_data()
+if (sys.nframe() == 0L) initialize_data(Sys.getenv("CRUISE_LOG_DATA_DIR", unset = "."))

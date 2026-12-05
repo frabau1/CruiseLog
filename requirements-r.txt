@@ -1,0 +1,12 @@
+shiny
+shinythemes
+tidyr
+stringr
+dplyr
+readr
+sf
+tmap
+data.table
+RColorBrewer
+DT
+nanoparquet
