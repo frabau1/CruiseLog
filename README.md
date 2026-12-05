@@ -51,3 +51,21 @@ Restart the app after changing the local data. The Cruise Number dropdown shows 
 | `S00_Ship_Meta_Data.RData` | `S00_Ship_Meta_Data` | Optional ship metadata, with `ship`, `Item`, and `Value` columns |
 
 The map needs port coordinates and ship statistics need reference data. The initializer creates the required schemas with zero rows.
+
+### Download port locations
+
+Install the downloader's dependencies once, then run it from the project directory.
+
+```sh
+Rscript -e 'install.packages(c("sf", "jsonlite", "ISOcodes", "stringr"))'
+Rscript download_ports.R
+```
+
+The utility downloads point data from an ArcGIS-hosted copy of the [World Port Index](https://msi.nga.mil/Publications/WPI) and builds the local `S00_Port_Shapefile.RData` used by the map. It reads no cruise records and uploads no data. It fills a missing or empty port file. To replace a populated file intentionally, use `Rscript download_ports.R --replace`. Restart the app after downloading.
+
+The index covers major ports. It may omit some cruise stops or list them under different names. The map matches the log's `Port` field to the catalog's `Port` key in `Port Name, Country` format. To look up the catalog's keys, run the following in R.
+
+```r
+load("S00_Port_Shapefile.RData")
+head(sort(S00_Port_Shapefile$Port))
+```
