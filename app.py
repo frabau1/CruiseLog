@@ -1,6 +1,7 @@
 """Browse, map, and manage local cruise records in Dash."""
 from functools import wraps
 from hashlib import sha256
+from math import floor
 from html import escape
 from threading import Lock
 from uuid import uuid4
@@ -8,6 +9,7 @@ from secrets import compare_digest, token_hex
 import base64
 import io
 import os
+import re
 
 import geopandas as gpd
 import folium
@@ -16,7 +18,7 @@ import pandas as pd
 import plotly.express as px
 import dash_ag_grid as dag
 import dash_bootstrap_components as dbc
-from dash import ALL, Dash, Input, Output, Patch, State, ctx, dcc, html, no_update
+from dash import ALL, MATCH, Dash, Input, Output, Patch, State, ctx, dcc, html, no_update
 from flask import session
 
 from cruise_data import (
@@ -136,6 +138,49 @@ def ship_metadata_catalog():
     return operators, META.merge(operators, on="ship", how="inner")
 
 
+def next_cruise_number():
+    numbers = pd.to_numeric(LOG.Cruise_Number, errors="coerce").dropna()
+    finite = numbers.loc[numbers.abs().lt(float("inf"))]
+    return max(1, floor(finite.max()) + 1) if not finite.empty else 1
+
+
+def format_time(value):
+    """Normalize recognizable times while preserving notes or unknown times."""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    text = value.strip()
+    match = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?", text, re.IGNORECASE)
+    if match:
+        hour, minute, meridiem = match.groups()
+        hour, minute = int(hour), int(minute or 0)
+        if 1 <= hour <= 12 and minute < 60:
+            return f"{hour}:{minute:02d} {meridiem.upper()}M"
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if match:
+        hour, minute = map(int, match.groups())
+        if hour < 24 and minute < 60:
+            return f"{hour % 12 or 12}:{minute:02d} {'AM' if hour < 12 else 'PM'}"
+    return text
+
+
+def port_key(value):
+    return re.sub(r"\s*,\s*", ", ", value.strip()).casefold() if isinstance(value, str) else ""
+
+
+PORT_OPTIONS = sorted(PORTS.Port.dropna().unique(), key=str.casefold)
+PORT_NAMES = {port_key(port): port for port in PORT_OPTIONS}
+PORT_NAMES["at sea"] = "At Sea"
+
+
+def canonical_port(value):
+    return PORT_NAMES.get(port_key(value), value.strip())
+
+
+def unknown_port(value):
+    key = port_key(value)
+    return bool(key and key not in PORT_NAMES)
+
+
 ITINERARY_FIELDS = ("Day", "Arrive", "Depart", "Port", "Notes")
 
 
@@ -144,102 +189,115 @@ def itinerary_row(index, day, values=None):
     values = values or {}
     cell_options = {
         "Day": {"type": "number", "min": 1, "step": 1, "value": day},
-        "Arrive": {"placeholder": "8:00 AM"},
-        "Depart": {"placeholder": "5:00 PM"},
-        "Port": {"placeholder": "Port, Country or At Sea"},
-        "Notes": {},
+        "Arrive": {"placeholder": "8:00 AM", "value": format_time(values.get("Arrive"))},
+        "Depart": {"placeholder": "5:00 PM", "value": format_time(values.get("Depart"))},
+        "Port": {"placeholder": "Port, Country or At Sea", "value": values.get("Port"),
+                 "list": "cruise-port-suggestions", "autoComplete": "off"},
+        "Notes": {"value": values.get("Notes")},
     }
-    return html.Tr([
-        html.Td(dbc.Input(
-            id={"type": f"itinerary-{field.lower()}", "index": index},
-            **({"value": values.get(field)} if field != "Day" else {}),
-            **cell_options[field],
-        ), style={"minWidth": width})
-        for field, width in zip(ITINERARY_FIELDS, ("85px", "110px", "110px", "210px", "240px"))
-    ])
+    cells = []
+    for field, width in zip(ITINERARY_FIELDS, ("85px", "110px", "110px", "240px", "240px")):
+        control = dbc.Input(
+            id={"type": f"itinerary-{field.lower()}", "index": index}, **cell_options[field]
+        )
+        if field == "Port":
+            warning = "Port not found in the local catalog. This stop will not appear on the map."
+            icon = html.Span(
+                "⚠", id={"type": "itinerary-port-warning", "index": index},
+                hidden=not unknown_port(values.get("Port")), title=warning,
+                role="img", className="text-warning fs-5", **{"aria-label": warning},
+            )
+            control = html.Div([control, icon], className="d-flex align-items-center gap-2")
+        cells.append(html.Td(control, style={"minWidth": width}))
+    return html.Tr(cells)
 
 
-MANAGE_ENTRIES_PANEL = html.Div(
-    id="manage-entries-panel", style={"display": "none"},
-    children=[
-        html.H3("Manage Cruise Log Entries"),
-        dbc.Row([
-            dbc.Col([
-                html.Label("Cruise to edit", htmlFor="manage-cruise-to-edit"),
-                dcc.Dropdown(
-                    id="manage-cruise-to-edit", options=cruise_choices(LOG)[1:],
-                    placeholder="Choose a cruise",
+def manage_entries_panel():
+    return html.Div(
+        id="manage-entries-panel", style={"display": "none"},
+        children=[
+            html.H3("Manage Cruise Log Entries"),
+            dbc.Row([
+                dbc.Col([
+                    html.Label("Cruise to edit", htmlFor="manage-cruise-to-edit"),
+                    dcc.Dropdown(
+                        id="manage-cruise-to-edit", options=cruise_choices(LOG)[1:],
+                        placeholder="Choose a cruise",
+                    ),
+                ], md=6),
+                dbc.Col(
+                    dbc.Button("Load Cruise", id="manage-edit-selected", color="secondary", outline=True),
+                    width="auto",
                 ),
-            ], md=6),
-            dbc.Col(
-                dbc.Button("Load Cruise", id="manage-edit-selected", color="secondary", outline=True),
-                width="auto",
+            ], className="g-2 align-items-end mb-4"),
+            html.P("Enter the cruise details once, then add or edit its itinerary below."),
+            dbc.Row([
+                dbc.Col([html.Label("Cruise Number"), dbc.Input(id="manage-cruise-number", type="number", min=1, step=1, value=next_cruise_number())], md=3),
+                dbc.Col([html.Label("Sail Date"), dcc.DatePickerSingle(id="manage-date", display_format="YYYY-MM-DD")], md=3),
+                dbc.Col([html.Label("Cruise Line"), dbc.Input(id="manage-line", type="text")], md=3),
+                dbc.Col([html.Label("Ship"), dbc.Input(id="manage-ship", type="text")], md=3),
+            ], className="g-2 mb-3"),
+            dbc.Row([
+                dbc.Col([html.Label("Stateroom"), dbc.Input(id="manage-stateroom", type="text")], md=3),
+                dbc.Col([html.Label("With"), dbc.Input(id="manage-with", type="text", placeholder="Names, separated by commas")], md=6),
+            ], className="g-2 mb-3"),
+            html.H4("Daily Itinerary"),
+            html.Datalist(
+                [html.Option(value=port) for port in ["At Sea", *PORT_OPTIONS]],
+                id="cruise-port-suggestions",
             ),
-        ], className="g-2 align-items-end mb-4"),
-        html.P("Enter the cruise details once, then add or edit its itinerary below."),
-        dbc.Row([
-            dbc.Col([html.Label("Cruise Number"), dbc.Input(id="manage-cruise-number", type="number", min=1, step=1)], md=3),
-            dbc.Col([html.Label("Sail Date"), dcc.DatePickerSingle(id="manage-date", display_format="YYYY-MM-DD")], md=3),
-            dbc.Col([html.Label("Cruise Line"), dbc.Input(id="manage-line", type="text")], md=3),
-            dbc.Col([html.Label("Ship"), dbc.Input(id="manage-ship", type="text")], md=3),
-        ], className="g-2 mb-3"),
-        dbc.Row([
-            dbc.Col([html.Label("Stateroom"), dbc.Input(id="manage-stateroom", type="text")], md=3),
-            dbc.Col([html.Label("With"), dbc.Input(id="manage-with", type="text", placeholder="Names, separated by commas")], md=6),
-        ], className="g-2 mb-3"),
-        html.H4("Daily Itinerary"),
-        html.P("Day 1 is the sail date. Use At Sea for a sea day. Repeat a day number for multiple stops."),
-        html.Div(
-            dbc.Table([
-                html.Thead(html.Tr([html.Th(field, scope="col") for field in ITINERARY_FIELDS])),
-                html.Tbody([itinerary_row(0, 1)], id="manage-itinerary"),
-            ], size="sm"),
-            className="table-responsive",
-        ),
-        dbc.Button("Add Day", id="manage-add-day", color="secondary", outline=True, className="me-2 mb-3"),
-        dbc.Button("Remove Last Row", id="manage-remove-day", color="secondary", outline=True, className="mb-3"),
-        html.Br(),
-        dbc.Button("Save Cruise", id="manage-save", color="primary", className="me-2"),
-        dbc.Button("Cancel Edit", id="manage-cancel-edit", color="secondary", outline=True, className="me-2"),
-        html.Span(id="manage-edit-mode", className="me-2 align-middle"),
-        html.Span(id="manage-status", className="align-middle"),
-        html.Hr(className="mt-4"),
-        html.H4("Existing Log Entries"),
-        html.P("Edit cells directly, then choose Save Changes. Select a row to remove it."),
-        html.P("Import adds new rows from a CSV export and skips duplicate entries."),
-        dbc.Button("Save Changes", id="manage-save-changes", color="success", className="me-2 mb-2"),
-        html.Span(id="manage-edit-status", className="me-2 align-middle"),
-        dbc.Button("Export Log (CSV)", id="manage-export", color="secondary", className="me-2 mb-2"),
-        dcc.Upload(
-            id="manage-import-upload",
-            children=dbc.Button("Choose CSV to Import", color="secondary"),
-            accept=".csv,text/csv", multiple=False,
-            className="d-inline-block me-2 mb-2",
-        ),
-        dbc.Button("Import CSV", id="manage-import", color="secondary", className="me-2 mb-2"),
-        dbc.Button("Remove Selected Entry", id="manage-remove", color="danger", className="mb-2"),
-        dag.AgGrid(
-            id="manage-grid", rowData=[],
-            columnDefs=[
-                {"field": "Entry_ID", "hide": True},
-                {"field": "Entry #", "width": 90},
-                {"field": "Date", "editable": True},
-                {"field": "Cruise_Number", "headerName": "Cruise #", "editable": True},
-                *[{"field": field, "editable": True} for field in (
-                    "Line", "Ship", "Stateroom", "Port", "With", "Arrive", "Depart", "Notes"
-                )],
-            ],
-            dashGridOptions={"rowSelection": {"mode": "singleRow"},
-                             "pagination": True, "paginationPageSize": 25,
-                             "getRowId": {"function": "params.data.Entry_ID"}},
-            style={"height": "550px", "width": "100%"},
-        ),
-        dcc.ConfirmDialog(
-            id="manage-remove-confirm",
-            message="Remove the selected cruise log entry? This cannot be undone.",
-        ),
-    ],
-)
+            html.P("Day 1 is the sail date. Use At Sea for a sea day. Repeat a day number for multiple stops."),
+            html.Div(
+                dbc.Table([
+                    html.Thead(html.Tr([html.Th(field, scope="col") for field in ITINERARY_FIELDS])),
+                    html.Tbody([itinerary_row(0, 1)], id="manage-itinerary"),
+                ], size="sm"),
+                className="table-responsive",
+            ),
+            dbc.Button("Add Day", id="manage-add-day", color="secondary", outline=True, className="me-2 mb-3"),
+            dbc.Button("Remove Last Row", id="manage-remove-day", color="secondary", outline=True, className="mb-3"),
+            html.Br(),
+            dbc.Button("Save Cruise", id="manage-save", color="primary", className="me-2"),
+            dbc.Button("Cancel Edit", id="manage-cancel-edit", color="secondary", outline=True, className="me-2"),
+            html.Span(id="manage-edit-mode", className="me-2 align-middle"),
+            html.Span(id="manage-status", className="align-middle"),
+            html.Hr(className="mt-4"),
+            html.H4("Existing Log Entries"),
+            html.P("Edit cells directly, then choose Save Changes. Select a row to remove it."),
+            html.P("Import adds new rows from a CSV export and skips duplicate entries."),
+            dbc.Button("Save Changes", id="manage-save-changes", color="success", className="me-2 mb-2"),
+            html.Span(id="manage-edit-status", className="me-2 align-middle"),
+            dbc.Button("Export Log (CSV)", id="manage-export", color="secondary", className="me-2 mb-2"),
+            dcc.Upload(
+                id="manage-import-upload",
+                children=dbc.Button("Choose CSV to Import", color="secondary"),
+                accept=".csv,text/csv", multiple=False,
+                className="d-inline-block me-2 mb-2",
+            ),
+            dbc.Button("Import CSV", id="manage-import", color="secondary", className="me-2 mb-2"),
+            dbc.Button("Remove Selected Entry", id="manage-remove", color="danger", className="mb-2"),
+            dag.AgGrid(
+                id="manage-grid", rowData=[],
+                columnDefs=[
+                    {"field": "Entry_ID", "hide": True},
+                    {"field": "Entry #", "width": 90},
+                    {"field": "Date", "editable": True},
+                    {"field": "Cruise_Number", "headerName": "Cruise #", "editable": True},
+                    *[{"field": field, "editable": True} for field in (
+                        "Line", "Ship", "Stateroom", "Port", "With", "Arrive", "Depart", "Notes"
+                    )],
+                ],
+                dashGridOptions={"rowSelection": {"mode": "singleRow"},
+                                 "pagination": True, "paginationPageSize": 25,
+                                 "getRowId": {"function": "params.data.Entry_ID"}},
+                style={"height": "550px", "width": "100%"},
+            ),
+            dcc.ConfirmDialog(
+                id="manage-remove-confirm",
+                message="Remove the selected cruise log entry? This cannot be undone.",
+            ),
+        ],
+    )
 
 
 app = Dash(__name__, title="Cruise Log",
@@ -251,58 +309,62 @@ def manage_authorized():
     return bool(MANAGE_PASSWORD and session.get("manage_authorized"))
 
 
-app.layout = dbc.Container([
-    html.H2("Cruise Log", className="mt-3 mb-3"),
-    dbc.Row([
-        dbc.Col([html.Label("Year Range"),
-                 dcc.RangeSlider(MIN_YEAR, MAX_YEAR, step=1, value=[MIN_YEAR, MAX_YEAR],
-                     marks={year: str(year) for year in range(MIN_YEAR, MAX_YEAR + 1, 2)},
-                     id="years")], md=12, className="mb-3"),
-        *[dbc.Col([html.Label(label), dcc.Dropdown(id=ident, options=opts,
-                     value="ALL", clearable=False)], md=4, className="mb-3")
-          for label, ident, opts in [
-              ("Cruise Number", "cruise", cruise_choices(LOG)),
-              ("Cruise Line", "line", choices(LOG.Line)),
-              ("Ship", "ship", choices(LOG.Ship)),
-              ("Cruising With", "person", [{"label": "ALL", "value": "ALL"}] +
-               [{"label": p, "value": p} for p in PEOPLE]),
-              ("Country", "country", choices(LOG.Country)),
-              ("Port", "port", choices(LOG.Port)),
-          ]],
-    ], className="g-2", id="filter-row"),
-    dbc.Row([dbc.Col([
-        html.Label("View"),
-        dcc.RadioItems(id="view", options=[{"label": VIEW_LABELS[v], "value": v}
-            for v in VIEW_OPTIONS], value="Summary", inline=True,
-            inputStyle={"marginRight": "6px"},
-            labelStyle={"display": "inline-block", "marginRight": "16px"}),
-    ])], className="mb-2"),
-    html.Hr(),
-    dcc.Tabs(id="tabs", value="tab-Table", children=[
-        *[dcc.Tab(label=name, value=f"tab-{name}") for name in ["Table", "Graph", "Map"]],
-        dcc.Tab(label="Ship Metadata", value="tab-Metadata"),
-        dcc.Tab(label="Manage Entries", value="tab-Manage"),
-    ]),
-    dcc.Store(id="log-version", data=0),
-    dcc.Store(id="manage-edit-data", data={}),
-    dcc.Store(id="manage-editing-id", data=None),
-    dcc.Store(id="manage-auth", storage_type="session", data=False),
-    html.Div(id="tab-content", className="mt-3"),
-    MANAGE_ENTRIES_PANEL,
-    dcc.Download(id="log-download"),
-    dbc.Modal([
-        dbc.ModalHeader(dbc.ModalTitle("Password Required")),
-        dbc.ModalBody([
-            html.P("Enter the password to access cruise log management."),
-            dbc.Input(id="manage-password", type="password", autoComplete="current-password",
-                      placeholder="Password", n_submit=0),
-            html.Div(id="manage-password-error", className="text-danger mt-2"),
+def serve_layout():
+    return dbc.Container([
+        html.H2("Cruise Log", className="mt-3 mb-3"),
+        dbc.Row([
+            dbc.Col([html.Label("Year Range"),
+                     dcc.RangeSlider(MIN_YEAR, MAX_YEAR, step=1, value=[MIN_YEAR, MAX_YEAR],
+                         marks={year: str(year) for year in range(MIN_YEAR, MAX_YEAR + 1, 2)},
+                         id="years")], md=12, className="mb-3"),
+            *[dbc.Col([html.Label(label), dcc.Dropdown(id=ident, options=opts,
+                         value="ALL", clearable=False)], md=4, className="mb-3")
+              for label, ident, opts in [
+                  ("Cruise Number", "cruise", cruise_choices(LOG)),
+                  ("Cruise Line", "line", choices(LOG.Line)),
+                  ("Ship", "ship", choices(LOG.Ship)),
+                  ("Cruising With", "person", [{"label": "ALL", "value": "ALL"}] +
+                   [{"label": p, "value": p} for p in PEOPLE]),
+                  ("Country", "country", choices(LOG.Country)),
+                  ("Port", "port", choices(LOG.Port)),
+              ]],
+        ], className="g-2", id="filter-row"),
+        dbc.Row([dbc.Col([
+            html.Label("View"),
+            dcc.RadioItems(id="view", options=[{"label": VIEW_LABELS[v], "value": v}
+                for v in VIEW_OPTIONS], value="Summary", inline=True,
+                inputStyle={"marginRight": "6px"},
+                labelStyle={"display": "inline-block", "marginRight": "16px"}),
+        ])], className="mb-2"),
+        html.Hr(),
+        dcc.Tabs(id="tabs", value="tab-Table", children=[
+            *[dcc.Tab(label=name, value=f"tab-{name}") for name in ["Table", "Graph", "Map"]],
+            dcc.Tab(label="Ship Metadata", value="tab-Metadata"),
+            dcc.Tab(label="Manage Entries", value="tab-Manage"),
         ]),
-        dbc.ModalFooter(dbc.Button("Unlock", id="manage-password-submit", color="primary", n_clicks=0)),
-    ], id="manage-password-modal", is_open=False, backdrop="static", keyboard=False),
-    html.Small("The default port catalog comes from the World Port Index. Locally supplied catalogs may use other sources.",
-               className="d-block text-muted mt-4 mb-3"),
-], fluid=True)
+        dcc.Store(id="log-version", data=0),
+        dcc.Store(id="manage-edit-data", data={}),
+        dcc.Store(id="manage-editing-id", data=None),
+        dcc.Store(id="manage-auth", storage_type="session", data=False),
+        html.Div(id="tab-content", className="mt-3"),
+        manage_entries_panel(),
+        dcc.Download(id="log-download"),
+        dbc.Modal([
+            dbc.ModalHeader(dbc.ModalTitle("Password Required")),
+            dbc.ModalBody([
+                html.P("Enter the password to access cruise log management."),
+                dbc.Input(id="manage-password", type="password", autoComplete="current-password",
+                          placeholder="Password", n_submit=0),
+                html.Div(id="manage-password-error", className="text-danger mt-2"),
+            ]),
+            dbc.ModalFooter(dbc.Button("Unlock", id="manage-password-submit", color="primary", n_clicks=0)),
+        ], id="manage-password-modal", is_open=False, backdrop="static", keyboard=False),
+        html.Small("The default port catalog comes from the World Port Index. Locally supplied catalogs may use other sources.",
+                   className="d-block text-muted mt-4 mb-3"),
+    ], fluid=True)
+
+
+app.layout = serve_layout
 
 
 def selected_data(years, cruise, line, ship, person, country, port):
@@ -352,13 +414,13 @@ def make_log_entry(date, cruise_number, arrive, depart, line, ship,
         "Cruise_Number": int(cruise_value),
         "Date": date_value,
         "Year": date_value.year,
-        "Arrive": arrive.strip() if arrive else pd.NA,
-        "Depart": depart.strip() if depart else pd.NA,
+        "Arrive": format_time(arrive) if arrive else pd.NA,
+        "Depart": format_time(depart) if depart else pd.NA,
         "Line": line.strip(),
         "Ship": ship.strip(),
         "ship": ship.strip(),
         "Stateroom": stateroom.strip() if stateroom else pd.NA,
-        "Port": port.strip(),
+        "Port": canonical_port(port),
         "With": people.strip() if people else pd.NA,
         "Notes": notes.strip() if notes else pd.NA,
     })
@@ -391,10 +453,13 @@ def apply_grid_edits(edits):
         updated.at[entry_id, "Cruise_Number"] = int(cruise_value)
         for column in ("Line", "Ship", "Stateroom", "Port", "With", "Arrive", "Depart", "Notes"):
             value = values.get(column)
+            if value not in (None, "") and column in ("Arrive", "Depart"):
+                value = format_time(str(value))
             updated.at[entry_id, column] = str(value).strip() if value not in (None, "") else pd.NA
         updated.at[entry_id, "ship"] = str(values["Ship"]).strip()
 
-        port_name = str(values["Port"]).strip()
+        port_name = canonical_port(str(values["Port"]))
+        updated.at[entry_id, "Port"] = port_name
         port_match = PORTS[PORTS.Port == port_name]
         for column in ("PortName", "Country", "url", "WB_Type", "WB_ISO3", "WB_Region"):
             if column in updated:
@@ -423,6 +488,11 @@ def log_entry_key(row):
     values.append(date.strftime("%Y-%m-%d") if pd.notna(date) else "")
     for column in CSV_ENTRY_FIELDS[2:]:
         value = row.get(column)
+        if pd.notna(value):
+            if column in ("Arrive", "Depart"):
+                value = format_time(str(value))
+            elif column == "Port":
+                value = canonical_port(str(value))
         values.append("" if pd.isna(value) else str(value).strip())
     return tuple(values)
 
@@ -993,6 +1063,31 @@ def confirm_manage_remove(_clicks, selected_rows, authenticated):
     return bool(manage_authorized() and selected_rows)
 
 
+@app.callback(
+    Output({"type": "itinerary-port-warning", "index": MATCH}, "hidden"),
+    Input({"type": "itinerary-port", "index": MATCH}, "value"),
+)
+def update_port_warning(value):
+    return not unknown_port(value)
+
+
+def format_time_on_blur(blur_count, value):
+    formatted = format_time(value)
+    return formatted if blur_count and formatted != value else no_update
+
+
+for time_field in ("arrive", "depart"):
+    time_input = {"type": f"itinerary-{time_field}", "index": MATCH}
+    app.callback(
+        Output(time_input, "value"), Input(time_input, "n_blur"),
+        State(time_input, "value"), prevent_initial_call=True,
+    )(format_time_on_blur)
+
+
+def empty_cruise_form():
+    return None, next_cruise_number(), None, None, None, None, [itinerary_row(0, 1)]
+
+
 def serialize_log_changes(callback):
     """Keep concurrent submissions from overwriting each other's log changes."""
     lock = Lock()
@@ -1035,11 +1130,16 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
                        stateroom, people, days, arrives, departs, ports, notes,
                        selected_rows, version, edits, import_contents, import_filename,
                        authenticated, editing_id, cruise_to_edit):
-    clear_form = (None,) * 6 + ([itinerary_row(0, 1)],)
     keep_form = (no_update,) * 7
     clear_edit = (None, "Save Cruise", "")
     keep_edit = (no_update, no_update, no_update)
     edits = edits or {}
+    starting_number = next_cruise_number()
+
+    def keep_draft():
+        number = next_cruise_number() if cruise_number in (None, starting_number) else no_update
+        return no_update, number, *keep_form[2:]
+
     if not manage_authorized():
         return (dbc.Alert("Unlock Manage Entries before making changes.", color="danger", className="d-inline-block mb-0"),
                 no_update, no_update, *keep_form, *keep_edit)
@@ -1089,7 +1189,7 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
                 no_update, [], *form_values, editing, "Save Cruise Changes", f"Editing {label}")
     if ctx.triggered_id == "manage-cancel-edit":
         return (dbc.Alert("Edit canceled.", color="info", className="d-inline-block mb-0"),
-                no_update, [], *clear_form, *clear_edit)
+                no_update, [], *empty_cruise_form(), *clear_edit)
     if ctx.triggered_id == "manage-save-changes":
         if editing_id:
             return (dbc.Alert("Save or cancel the form edit before saving table edits.", color="warning", className="d-inline-block mb-0"),
@@ -1101,7 +1201,7 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
             updated = apply_grid_edits(edits)
             save_managed_log(updated)
             return (dbc.Alert("Changes saved.", color="success", className="d-inline-block mb-0"),
-                    (version or 0) + 1, [], *keep_form, *keep_edit)
+                    (version or 0) + 1, [], *keep_draft(), *keep_edit)
         except Exception as exc:
             return (dbc.Alert(str(exc), color="warning", className="d-inline-block mb-0"),
                     no_update, no_update, *keep_form, *keep_edit)
@@ -1133,7 +1233,7 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
             updated = pd.concat([base, pd.DataFrame(rows)], ignore_index=True)
             save_managed_log(updated)
             return (dbc.Alert(message, color="success", className="d-inline-block mb-0"),
-                    (version or 0) + 1, [], *clear_form, *clear_edit)
+                    (version or 0) + 1, [], *empty_cruise_form(), *clear_edit)
         except Exception as exc:
             return (dbc.Alert(str(exc), color="warning", className="d-inline-block mb-0"),
                     no_update, no_update, *keep_form, *keep_edit)
@@ -1149,7 +1249,7 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
                         no_update, [], *keep_form, *keep_edit)
             save_managed_log(updated)
             return (dbc.Alert(f"Imported {added:,} rows; skipped {skipped:,} duplicates.", color="success", className="d-inline-block mb-0"),
-                    (version or 0) + 1, [], *keep_form, *keep_edit)
+                    (version or 0) + 1, [], *keep_draft(), *keep_edit)
         except Exception as exc:
             return (dbc.Alert(f"Import failed: {exc}", color="danger", className="d-inline-block mb-0"),
                     no_update, no_update, *keep_form, *keep_edit)
@@ -1168,7 +1268,7 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
     try:
         save_managed_log(updated)
         return (dbc.Alert("Entry removed.", color="success", className="d-inline-block mb-0"),
-                (version or 0) + 1, [], *keep_form, *keep_edit)
+                (version or 0) + 1, [], *keep_draft(), *keep_edit)
     except Exception as exc:
         return (dbc.Alert(f"Remove failed: {exc}", color="danger", className="d-inline-block mb-0"),
                 no_update, no_update, *keep_form, *keep_edit)
