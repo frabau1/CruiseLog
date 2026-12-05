@@ -48,6 +48,8 @@ Cruise_Number,Date,Arrive,Depart,Line,Ship,Stateroom,Port,With,Notes
 
 Set `CRUISE_MANAGE_PASSWORD` in your shell before starting locally, or in a local `.env` file before running Compose. Unlock **Manage Entries** to import or export CSV, add or edit individual stops, or remove a row. Changes are saved to a separate managed log and appear in the app immediately. The original log file is preserved.
 
+To enter a cruise, fill in the shared details once, then click **Add Day** to build its itinerary. Day 1 uses the sail date. Enter `At Sea` for sea days, or repeat a day number for multiple stops on the same day. **Save Cruise** validates and saves the whole itinerary together.
+
 The Cruise Number dropdown and **By Cruise** views show `number - ship name`.
 
 | File | Contents |
