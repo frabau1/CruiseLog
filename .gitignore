@@ -1,0 +1,22 @@
+# Local data, travel records and generated reference files
+*.RData
+*.rda
+*.rds
+*.xlsx
+*.xls
+*.csv
+*.geojson
+*.gpkg
+*.shp
+*.dbf
+*.shx
+*.prj
+.cruise-log-*
+
+# Local RStudio and publishing settings
+.Rhistory
+.Rproj.user/
+rsconnect/
+.Renviron
+.Rprofile
+.DS_Store
