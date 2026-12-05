@@ -32,11 +32,10 @@ library(RColorBrewer)
 source("initialize_data.R")
 initialize_data()
 
-load('S00_Log.RData')
-
-load('S00_Port_Shapefile.RData')
-load('S00_Stub_Ship.RData')
-load('S00_Ship_Meta_Data.RData')
+S00_Log <- nanoparquet::read_parquet("S00_Log.parquet")
+S00_Port_Shapefile <- read_port_catalog()
+S00_Stub_Ship <- nanoparquet::read_parquet("S00_Stub_Ship.parquet")
+S00_Ship_Meta_Data <- nanoparquet::read_parquet("S00_Ship_Meta_Data.parquet")
 
 S00_Ship_Meta_Data <- S00_Ship_Meta_Data %>%
   filter(!is.null(Value))

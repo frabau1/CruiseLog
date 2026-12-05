@@ -20,3 +20,8 @@ rsconnect/
 .Renviron
 .Rprofile
 .DS_Store
+
+# Generated app data and Python environment
+*.parquet
+.venv/
+__pycache__/
