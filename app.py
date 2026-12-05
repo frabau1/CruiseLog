@@ -259,14 +259,14 @@ def manage_entries_panel():
             html.Br(),
             dbc.Button("Save Cruise", id="manage-save", color="primary", className="me-2"),
             dbc.Button("Cancel Edit", id="manage-cancel-edit", color="secondary", outline=True, className="me-2"),
+            dbc.Button("Remove Cruise", id="manage-remove", color="danger", outline=True,
+                       disabled=True, className="me-2"),
+            dcc.ConfirmDialog(id="manage-remove-confirm"),
             html.Span(id="manage-edit-mode", className="me-2 align-middle"),
             html.Span(id="manage-status", className="align-middle"),
             html.Hr(className="mt-4"),
-            html.H4("Existing Log Entries"),
-            html.P("Edit cells directly, then choose Save Changes. Select a row to remove it."),
+            html.H4("Import and Export"),
             html.P("Import adds new rows from a CSV export and skips duplicate entries."),
-            dbc.Button("Save Changes", id="manage-save-changes", color="success", className="me-2 mb-2"),
-            html.Span(id="manage-edit-status", className="me-2 align-middle"),
             dbc.Button("Export Log (CSV)", id="manage-export", color="secondary", className="me-2 mb-2"),
             dcc.Upload(
                 id="manage-import-upload",
@@ -275,27 +275,6 @@ def manage_entries_panel():
                 className="d-inline-block me-2 mb-2",
             ),
             dbc.Button("Import CSV", id="manage-import", color="secondary", className="me-2 mb-2"),
-            dbc.Button("Remove Selected Entry", id="manage-remove", color="danger", className="mb-2"),
-            dag.AgGrid(
-                id="manage-grid", rowData=[],
-                columnDefs=[
-                    {"field": "Entry_ID", "hide": True},
-                    {"field": "Entry #", "width": 90},
-                    {"field": "Date", "editable": True},
-                    {"field": "Cruise_Number", "headerName": "Cruise #", "editable": True},
-                    *[{"field": field, "editable": True} for field in (
-                        "Line", "Ship", "Stateroom", "Port", "With", "Arrive", "Depart", "Notes"
-                    )],
-                ],
-                dashGridOptions={"rowSelection": {"mode": "singleRow"},
-                                 "pagination": True, "paginationPageSize": 25,
-                                 "getRowId": {"function": "params.data.Entry_ID"}},
-                style={"height": "550px", "width": "100%"},
-            ),
-            dcc.ConfirmDialog(
-                id="manage-remove-confirm",
-                message="Remove the selected cruise log entry? This cannot be undone.",
-            ),
         ],
     )
 
@@ -343,7 +322,6 @@ def serve_layout():
             dcc.Tab(label="Manage Entries", value="tab-Manage"),
         ]),
         dcc.Store(id="log-version", data=0),
-        dcc.Store(id="manage-edit-data", data={}),
         dcc.Store(id="manage-editing-id", data=None),
         dcc.Store(id="manage-auth", storage_type="session", data=False),
         html.Div(id="tab-content", className="mt-3"),
@@ -434,47 +412,6 @@ def make_log_entry(date, cruise_number, arrive, depart, line, ship,
     return row
 
 
-def apply_grid_edits(edits):
-    updated = LOG.set_index("Entry_ID", drop=False).copy()
-    for entry_id, values in edits.items():
-        if entry_id not in updated.index:
-            continue
-        date_value = pd.to_datetime(values.get("Date"), errors="coerce")
-        if pd.isna(date_value):
-            raise ValueError("Every edited entry needs a valid date.")
-        cruise_value = pd.to_numeric(values.get("Cruise_Number"), errors="coerce")
-        if pd.isna(cruise_value) or float(cruise_value) < 1 or not float(cruise_value).is_integer():
-            raise ValueError("Cruise number must be a positive whole number.")
-        for column in ("Line", "Ship", "Port"):
-            if not str(values.get(column, "")).strip():
-                raise ValueError(f"{column} is required.")
-        updated.at[entry_id, "Date"] = date_value
-        updated.at[entry_id, "Year"] = date_value.year
-        updated.at[entry_id, "Cruise_Number"] = int(cruise_value)
-        for column in ("Line", "Ship", "Stateroom", "Port", "With", "Arrive", "Depart", "Notes"):
-            value = values.get(column)
-            if value not in (None, "") and column in ("Arrive", "Depart"):
-                value = format_time(str(value))
-            updated.at[entry_id, column] = str(value).strip() if value not in (None, "") else pd.NA
-        updated.at[entry_id, "ship"] = str(values["Ship"]).strip()
-
-        port_name = canonical_port(str(values["Port"]))
-        updated.at[entry_id, "Port"] = port_name
-        port_match = PORTS[PORTS.Port == port_name]
-        for column in ("PortName", "Country", "url", "WB_Type", "WB_ISO3", "WB_Region"):
-            if column in updated:
-                updated.at[entry_id, column] = pd.NA
-        if not port_match.empty:
-            for column in ("PortName", "Country", "url", "WB_Type", "WB_ISO3", "WB_Region"):
-                if column in updated and column in port_match:
-                    updated.at[entry_id, column] = port_match.iloc[0][column]
-        elif "," in port_name:
-            updated.at[entry_id, "PortName"], updated.at[entry_id, "Country"] = [
-                part.strip() for part in port_name.split(",", 1)
-            ]
-    return updated.reset_index(drop=True)
-
-
 CSV_ENTRY_FIELDS = [
     "Cruise_Number", "Date", "Arrive", "Depart", "Line", "Ship",
     "Stateroom", "Port", "With", "Notes",
@@ -512,6 +449,13 @@ def cruise_revision(entries):
     # Detect a change made after the editor loaded this cruise.
     values = [(row["Entry_ID"], log_entry_key(row)) for row in entries.to_dict("records")]
     return sha256(repr(values).encode()).hexdigest()
+
+
+def loaded_cruise(editing):
+    match = cruise_entries(editing["number"])
+    if match.empty or cruise_revision(match) != editing["revision"]:
+        raise ValueError("This cruise changed after you opened it. Cancel and load it again.")
+    return match
 
 
 def make_itinerary_entries(sail_date, cruise_number, line, ship, stateroom, people,
@@ -963,10 +907,10 @@ def render_tab(tab_name, view_name, years, cruise, line, ship, person, country, 
     Output("person", "options"), Output("person", "value"),
     Output("country", "options"), Output("country", "value"),
     Output("port", "options"), Output("port", "value"),
-    Output("manage-cruise-to-edit", "options"),
-    Input("log-version", "data"), prevent_initial_call=True,
+    Output("manage-cruise-to-edit", "options"), Output("manage-cruise-to-edit", "value"),
+    Input("log-version", "data"), State("manage-cruise-to-edit", "value"), prevent_initial_call=True,
 )
-def refresh_log_filters(_version):
+def refresh_log_filters(_version, edit_choice=None):
     low, high = year_range(LOG)
     marks = {year: str(year) for year in range(low, high + 1, 2)}
     marks.setdefault(high, str(high))
@@ -976,6 +920,7 @@ def refresh_log_filters(_version):
         for name in str(value).split(",")
         if name.strip()
     })
+    editor_options = cruise_choices(LOG)[1:]
     return (
         low, high, marks, [low, high],
         cruise_choices(LOG), "ALL",
@@ -984,7 +929,7 @@ def refresh_log_filters(_version):
         [{"label": "ALL", "value": "ALL"}] + [{"label": name, "value": name} for name in people], "ALL",
         choices(LOG.Country), "ALL",
         choices(LOG.Port), "ALL",
-        cruise_choices(LOG)[1:],
+        editor_options, edit_choice if any(option["value"] == edit_choice for option in editor_options) else None,
     )
 
 
@@ -1016,51 +961,21 @@ def gate_manage_access(tab_name, _clicks, password, authenticated):
     return {"display": "none"}, False, "", False, no_update
 
 
-@app.callback(
-    Output("manage-edit-data", "data"), Output("manage-edit-status", "children"),
-    Input("manage-grid", "cellValueChanged"), Input("log-version", "data"),
-    State("manage-edit-data", "data"), State("manage-auth", "data"),
-    prevent_initial_call=True,
-)
-def track_grid_edits(change, _version, current, authenticated):
-    if not manage_authorized():
-        return {}, ""
-    if ctx.triggered_id == "log-version":
-        return {}, ""
-    if not change:
-        return no_update, no_update
-    row = change.get("data") or {}
-    entry_id = row.get("Entry_ID")
-    if not entry_id:
-        return no_update, no_update
-    edits = dict(current or {})
-    edits[str(entry_id)] = row
-    return edits, f"{len(edits)} edited row(s) not saved"
-
-
-@app.callback(Output("manage-grid", "rowData"), Input("log-version", "data"),
-              Input("manage-auth", "data"))
-def refresh_manage_grid(_version, authenticated):
-    if not manage_authorized():
-        return []
-    entries = LOG.sort_values("Date", ascending=False, kind="stable").reset_index(drop=True).copy()
-    entries.insert(0, "Entry #", range(1, len(entries) + 1))
-    entries["Date"] = entries.Date.dt.strftime("%Y-%m-%d")
-    entries = entries[[
-        "Entry_ID", "Entry #", "Date", "Cruise_Number", "Line", "Ship",
-        "Stateroom", "Port", "With", "Arrive", "Depart", "Notes",
-    ]].astype(object)
-    return entries.where(pd.notna(entries), "").to_dict("records")
+@app.callback(Output("manage-remove", "disabled"), Input("manage-editing-id", "data"))
+def disable_cruise_removal(editing):
+    return not editing
 
 
 @app.callback(
     Output("manage-remove-confirm", "displayed"),
-    Input("manage-remove", "n_clicks"), State("manage-grid", "selectedRows"),
-    State("manage-auth", "data"),
+    Output("manage-remove-confirm", "message"),
+    Input("manage-remove", "n_clicks"), State("manage-editing-id", "data"),
     prevent_initial_call=True,
 )
-def confirm_manage_remove(_clicks, selected_rows, authenticated):
-    return bool(manage_authorized() and selected_rows)
+def confirm_cruise_removal(clicks, editing):
+    if not clicks or not manage_authorized() or not editing:
+        return False, no_update
+    return True, f"Remove {editing['label']} and all of its itinerary rows? This cannot be undone."
 
 
 @app.callback(
@@ -1102,14 +1017,13 @@ def serialize_log_changes(callback):
 
 @app.callback(
     Output("manage-status", "children"), Output("log-version", "data"),
-    Output("manage-grid", "selectedRows"),
     Output("manage-date", "date"), Output("manage-cruise-number", "value"),
     Output("manage-line", "value"), Output("manage-ship", "value"),
     Output("manage-stateroom", "value"), Output("manage-with", "value"),
     Output("manage-itinerary", "children"),
     Output("manage-editing-id", "data"), Output("manage-save", "children"),
     Output("manage-edit-mode", "children"),
-    Input("manage-save", "n_clicks"), Input("manage-save-changes", "n_clicks"),
+    Input("manage-save", "n_clicks"),
     Input("manage-import", "n_clicks"), Input("manage-remove-confirm", "submit_n_clicks"),
     Input("manage-edit-selected", "n_clicks"), Input("manage-cancel-edit", "n_clicks"),
     Input("manage-add-day", "n_clicks"), Input("manage-remove-day", "n_clicks"),
@@ -1118,22 +1032,19 @@ def serialize_log_changes(callback):
     State("manage-stateroom", "value"), State("manage-with", "value"),
     *[State({"type": f"itinerary-{field.lower()}", "index": ALL}, "value")
       for field in ITINERARY_FIELDS],
-    State("manage-grid", "selectedRows"), State("log-version", "data"),
-    State("manage-edit-data", "data"), State("manage-import-upload", "contents"),
-    State("manage-import-upload", "filename"), State("manage-auth", "data"),
+    State("log-version", "data"), State("manage-import-upload", "contents"),
+    State("manage-import-upload", "filename"),
     State("manage-editing-id", "data"), State("manage-cruise-to-edit", "value"),
     prevent_initial_call=True,
 )
 @serialize_log_changes
-def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _cancel_edit,
+def manage_log_entries(_save, _import, remove_confirmed, _edit_selected, _cancel_edit,
                        _add_day, _remove_day, sail_date, cruise_number, line, ship,
                        stateroom, people, days, arrives, departs, ports, notes,
-                       selected_rows, version, edits, import_contents, import_filename,
-                       authenticated, editing_id, cruise_to_edit):
+                       version, import_contents, import_filename, editing_id, cruise_to_edit):
     keep_form = (no_update,) * 7
     clear_edit = (None, "Save Cruise", "")
     keep_edit = (no_update, no_update, no_update)
-    edits = edits or {}
     starting_number = next_cruise_number()
 
     def keep_draft():
@@ -1142,7 +1053,7 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
 
     if not manage_authorized():
         return (dbc.Alert("Unlock Manage Entries before making changes.", color="danger", className="d-inline-block mb-0"),
-                no_update, no_update, *keep_form, *keep_edit)
+                no_update, *keep_form, *keep_edit)
 
     if ctx.triggered_id in ("manage-add-day", "manage-remove-day"):
         rows = Patch()
@@ -1152,20 +1063,20 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
         elif len(days) > 1:
             del rows[len(days) - 1]
         else:
-            return (no_update, no_update, no_update, *keep_form, *keep_edit)
-        return (no_update, no_update, no_update, *keep_form[:-1], rows, *keep_edit)
+            return (no_update, no_update, *keep_form, *keep_edit)
+        return (no_update, no_update, *keep_form[:-1], rows, *keep_edit)
 
     if ctx.triggered_id == "manage-edit-selected":
-        if edits or editing_id:
+        if editing_id:
             return (dbc.Alert("Save or cancel pending edits before loading a cruise.", color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
+                    no_update, *keep_form, *keep_edit)
         if not cruise_to_edit:
             return (dbc.Alert("Choose a cruise to edit.", color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
+                    no_update, *keep_form, *keep_edit)
         match = cruise_entries(cruise_to_edit)
         if match.empty:
             return (dbc.Alert("The selected cruise was not found.", color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
+                    no_update, *keep_form, *keep_edit)
         first = match.Date.min()
         date_value = first.strftime("%Y-%m-%d") if pd.notna(first) else None
         header = match.iloc[0]
@@ -1184,39 +1095,18 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
             itinerary,
         )
         label = cruise_label(header.Cruise_Number, header.Ship)
-        editing = {"number": cruise_to_edit, "revision": cruise_revision(match)}
+        editing = {"number": cruise_to_edit, "revision": cruise_revision(match), "label": label}
         return (dbc.Alert(f"Loaded {len(itinerary):,} itinerary row(s).", color="info", className="d-inline-block mb-0"),
-                no_update, [], *form_values, editing, "Save Cruise Changes", f"Editing {label}")
+                no_update, *form_values, editing, "Save Cruise Changes", f"Editing {label}")
     if ctx.triggered_id == "manage-cancel-edit":
         return (dbc.Alert("Edit canceled.", color="info", className="d-inline-block mb-0"),
-                no_update, [], *empty_cruise_form(), *clear_edit)
-    if ctx.triggered_id == "manage-save-changes":
-        if editing_id:
-            return (dbc.Alert("Save or cancel the form edit before saving table edits.", color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
-        if not edits:
-            return (dbc.Alert("There are no unsaved edits.", color="info", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
-        try:
-            updated = apply_grid_edits(edits)
-            save_managed_log(updated)
-            return (dbc.Alert("Changes saved.", color="success", className="d-inline-block mb-0"),
-                    (version or 0) + 1, [], *keep_draft(), *keep_edit)
-        except Exception as exc:
-            return (dbc.Alert(str(exc), color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
-
+                no_update, *empty_cruise_form(), *clear_edit)
     if ctx.triggered_id == "manage-save":
-        if edits:
-            return (dbc.Alert("Save or discard the table edits before saving the cruise.", color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
         try:
             previous = None
             base = LOG
             if editing_id:
-                previous = cruise_entries(editing_id["number"])
-                if previous.empty or cruise_revision(previous) != editing_id["revision"]:
-                    raise ValueError("This cruise changed after you opened it. Cancel and load it again before saving.")
+                previous = loaded_cruise(editing_id)
                 base = LOG.loc[~LOG.Entry_ID.isin(previous.Entry_ID)]
 
             rows = make_itinerary_entries(
@@ -1233,45 +1123,39 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
             updated = pd.concat([base, pd.DataFrame(rows)], ignore_index=True)
             save_managed_log(updated)
             return (dbc.Alert(message, color="success", className="d-inline-block mb-0"),
-                    (version or 0) + 1, [], *empty_cruise_form(), *clear_edit)
+                    (version or 0) + 1, *empty_cruise_form(), *clear_edit)
         except Exception as exc:
             return (dbc.Alert(str(exc), color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
+                    no_update, *keep_form, *keep_edit)
 
     if ctx.triggered_id == "manage-import":
-        if edits or editing_id:
+        if editing_id:
             return (dbc.Alert("Save or cancel pending edits before importing a CSV.", color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
+                    no_update, *keep_form, *keep_edit)
         try:
             updated, added, skipped = import_log_csv(import_contents, import_filename)
             if not added:
                 return (dbc.Alert(f"No new rows imported; skipped {skipped:,} duplicate entries.", color="info", className="d-inline-block mb-0"),
-                        no_update, [], *keep_form, *keep_edit)
+                        no_update, *keep_form, *keep_edit)
             save_managed_log(updated)
             return (dbc.Alert(f"Imported {added:,} rows; skipped {skipped:,} duplicates.", color="success", className="d-inline-block mb-0"),
-                    (version or 0) + 1, [], *keep_draft(), *keep_edit)
+                    (version or 0) + 1, *keep_draft(), *keep_edit)
         except Exception as exc:
             return (dbc.Alert(f"Import failed: {exc}", color="danger", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
+                    no_update, *keep_form, *keep_edit)
 
-    if edits or editing_id:
-        return (dbc.Alert("Save the table edits before removing an entry.", color="warning", className="d-inline-block mb-0"),
-                no_update, no_update, *keep_form, *keep_edit)
-    if not selected_rows:
-        return (dbc.Alert("Select a log entry first.", color="warning", className="d-inline-block mb-0"),
-                no_update, [], *keep_form, *keep_edit)
-    entry_id = selected_rows[0].get("Entry_ID")
-    updated = LOG[LOG.Entry_ID != entry_id].copy()
-    if len(updated) == len(LOG):
-        return (dbc.Alert("The selected entry was not found.", color="warning", className="d-inline-block mb-0"),
-                no_update, [], *keep_form, *keep_edit)
-    try:
-        save_managed_log(updated)
-        return (dbc.Alert("Entry removed.", color="success", className="d-inline-block mb-0"),
-                (version or 0) + 1, [], *keep_draft(), *keep_edit)
-    except Exception as exc:
-        return (dbc.Alert(f"Remove failed: {exc}", color="danger", className="d-inline-block mb-0"),
-                no_update, no_update, *keep_form, *keep_edit)
+    if ctx.triggered_id == "manage-remove-confirm" and remove_confirmed and editing_id:
+        try:
+            previous = loaded_cruise(editing_id)
+            save_managed_log(LOG.loc[~LOG.Entry_ID.isin(previous.Entry_ID)].copy())
+            message = f"Removed {editing_id['label']} and all {len(previous):,} itinerary row(s)."
+            return (dbc.Alert(message, color="success", className="d-inline-block mb-0"),
+                    (version or 0) + 1, *empty_cruise_form(), *clear_edit)
+        except Exception as exc:
+            return (dbc.Alert(f"Remove failed: {exc}", color="danger", className="d-inline-block mb-0"),
+                    no_update, *keep_form, *keep_edit)
+
+    return (no_update, no_update, *keep_form, *keep_edit)
 
 
 @app.callback(Output("log-download", "data"), Input("manage-export", "n_clicks"),
