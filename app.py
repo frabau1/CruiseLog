@@ -1,5 +1,6 @@
 """Browse, map, and manage local cruise records in Dash."""
 from functools import wraps
+from hashlib import sha256
 from html import escape
 from threading import Lock
 from uuid import uuid4
@@ -162,7 +163,20 @@ MANAGE_ENTRIES_PANEL = html.Div(
     id="manage-entries-panel", style={"display": "none"},
     children=[
         html.H3("Manage Cruise Log Entries"),
-        html.P("Enter the cruise details once, then add the itinerary below."),
+        dbc.Row([
+            dbc.Col([
+                html.Label("Cruise to edit", htmlFor="manage-cruise-to-edit"),
+                dcc.Dropdown(
+                    id="manage-cruise-to-edit", options=cruise_choices(LOG)[1:],
+                    placeholder="Choose a cruise",
+                ),
+            ], md=6),
+            dbc.Col(
+                dbc.Button("Load Cruise", id="manage-edit-selected", color="secondary", outline=True),
+                width="auto",
+            ),
+        ], className="g-2 align-items-end mb-4"),
+        html.P("Enter the cruise details once, then add or edit its itinerary below."),
         dbc.Row([
             dbc.Col([html.Label("Cruise Number"), dbc.Input(id="manage-cruise-number", type="number", min=1, step=1)], md=3),
             dbc.Col([html.Label("Sail Date"), dcc.DatePickerSingle(id="manage-date", display_format="YYYY-MM-DD")], md=3),
@@ -193,7 +207,6 @@ MANAGE_ENTRIES_PANEL = html.Div(
         html.H4("Existing Log Entries"),
         html.P("Edit cells directly, then choose Save Changes. Select a row to remove it."),
         html.P("Import adds new rows from a CSV export and skips duplicate entries."),
-        dbc.Button("Edit Selected Entry", id="manage-edit-selected", color="primary", outline=True, className="me-2 mb-2"),
         dbc.Button("Save Changes", id="manage-save-changes", color="success", className="me-2 mb-2"),
         html.Span(id="manage-edit-status", className="me-2 align-middle"),
         dbc.Button("Export Log (CSV)", id="manage-export", color="secondary", className="me-2 mb-2"),
@@ -414,16 +427,35 @@ def log_entry_key(row):
     return tuple(values)
 
 
+SHARED_CRUISE_FIELDS = ("Line", "Ship", "Stateroom", "With")
+
+
+def field_text(value):
+    return "" if pd.isna(value) else str(value).strip()
+
+
+def cruise_entries(number):
+    return LOG.loc[LOG.Cruise_Number.astype(str).eq(number)].sort_values("Date", kind="stable")
+
+
+def cruise_revision(entries):
+    # Detect a change made after the editor loaded this cruise.
+    values = [(row["Entry_ID"], log_entry_key(row)) for row in entries.to_dict("records")]
+    return sha256(repr(values).encode()).hexdigest()
+
+
 def make_itinerary_entries(sail_date, cruise_number, line, ship, stateroom, people,
-                           itinerary, *, editing=False):
-    """Validate every row before returning any entries for the save."""
+                           itinerary, previous=None):
+    """Validate and build every stop before publishing the edited itinerary."""
     sail_date = pd.to_datetime(sail_date, errors="coerce")
     if pd.isna(sail_date):
         raise ValueError("Enter a valid sail date.")
-    if not itinerary or (editing and len(itinerary) != 1):
-        raise ValueError("An existing entry edit must have exactly one itinerary row."
-                         if editing else "Add at least one itinerary row.")
+    if not itinerary:
+        raise ValueError("Add at least one itinerary row.")
 
+    originals = [] if previous is None else previous.to_dict("records")
+    header = tuple(field_text(value) for value in (line, ship, stateroom, people))
+    original_header = tuple(field_text(originals[0][field]) for field in SHARED_CRUISE_FIELDS) if originals else ()
     entries = []
     seen = set()
     has_sail_day = False
@@ -434,8 +466,27 @@ def make_itinerary_entries(sail_date, cruise_number, line, ship, stateroom, peop
                 raise ValueError("Day must be a positive whole number.")
             has_sail_day |= number == 1
             date = sail_date + pd.Timedelta(days=int(number) - 1)
-            row = make_log_entry(date, cruise_number, arrive, depart, line, ship,
-                                 stateroom, port, people, notes)
+
+            # Existing exports may have different companions or rooms by stop.
+            # Keep those values unless the user changes the corresponding cruise field.
+            original = originals[position - 1] if position <= len(originals) else None
+            details = dict(zip(SHARED_CRUISE_FIELDS, header))
+            if original:
+                for field, initial, value in zip(SHARED_CRUISE_FIELDS, original_header, header):
+                    if value == initial:
+                        details[field] = field_text(original[field])
+
+            row = make_log_entry(date, cruise_number, arrive, depart, details["Line"],
+                                 details["Ship"], details["Stateroom"], port, details["With"], notes)
+            if original:
+                if field_text(original["Port"]) == row["Port"]:
+                    for column in ("PortName", "Country", "url", "WB_Type", "WB_ISO3", "WB_Region"):
+                        if column in original:
+                            row[column] = original[column]
+                row = {**original, **{field: row[field] for field in (
+                    *CSV_ENTRY_FIELDS, "Year", "ship", "PortName", "Country", "url",
+                    "WB_Type", "WB_ISO3", "WB_Region",
+                ) if field in row}}
             key = log_entry_key(row)
             if key in seen:
                 raise ValueError("This stop duplicates an earlier row in the itinerary.")
@@ -443,7 +494,7 @@ def make_itinerary_entries(sail_date, cruise_number, line, ship, stateroom, peop
             raise ValueError(f"Itinerary row {position}: {error}") from error
         seen.add(key)
         entries.append(row)
-    if not editing and not has_sail_day:
+    if not has_sail_day:
         raise ValueError("Include an itinerary row for Day 1, the sail date.")
     return entries
 
@@ -842,6 +893,7 @@ def render_tab(tab_name, view_name, years, cruise, line, ship, person, country, 
     Output("person", "options"), Output("person", "value"),
     Output("country", "options"), Output("country", "value"),
     Output("port", "options"), Output("port", "value"),
+    Output("manage-cruise-to-edit", "options"),
     Input("log-version", "data"), prevent_initial_call=True,
 )
 def refresh_log_filters(_version):
@@ -862,6 +914,7 @@ def refresh_log_filters(_version):
         [{"label": "ALL", "value": "ALL"}] + [{"label": name, "value": name} for name in people], "ALL",
         choices(LOG.Country), "ALL",
         choices(LOG.Port), "ALL",
+        cruise_choices(LOG)[1:],
     )
 
 
@@ -973,7 +1026,7 @@ def serialize_log_changes(callback):
     State("manage-grid", "selectedRows"), State("log-version", "data"),
     State("manage-edit-data", "data"), State("manage-import-upload", "contents"),
     State("manage-import-upload", "filename"), State("manage-auth", "data"),
-    State("manage-editing-id", "data"),
+    State("manage-editing-id", "data"), State("manage-cruise-to-edit", "value"),
     prevent_initial_call=True,
 )
 @serialize_log_changes
@@ -981,7 +1034,7 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
                        _add_day, _remove_day, sail_date, cruise_number, line, ship,
                        stateroom, people, days, arrives, departs, ports, notes,
                        selected_rows, version, edits, import_contents, import_filename,
-                       authenticated, editing_id):
+                       authenticated, editing_id, cruise_to_edit):
     clear_form = (None,) * 6 + ([itinerary_row(0, 1)],)
     keep_form = (no_update,) * 7
     clear_edit = (None, "Save Cruise", "")
@@ -992,10 +1045,6 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
                 no_update, no_update, *keep_form, *keep_edit)
 
     if ctx.triggered_id in ("manage-add-day", "manage-remove-day"):
-        if editing_id:
-            return (dbc.Alert("Save or cancel the entry edit before adding or removing itinerary rows.",
-                              color="warning", className="d-inline-block mb-0"),
-                    no_update, no_update, *keep_form, *keep_edit)
         rows = Patch()
         if ctx.triggered_id == "manage-add-day":
             numbers = [day for day in days if isinstance(day, (int, float)) and day >= 1]
@@ -1007,36 +1056,37 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
         return (no_update, no_update, no_update, *keep_form[:-1], rows, *keep_edit)
 
     if ctx.triggered_id == "manage-edit-selected":
-        if edits:
-            return (dbc.Alert("Save or discard table edits before loading a row into the form.", color="warning", className="d-inline-block mb-0"),
+        if edits or editing_id:
+            return (dbc.Alert("Save or cancel pending edits before loading a cruise.", color="warning", className="d-inline-block mb-0"),
                     no_update, no_update, *keep_form, *keep_edit)
-        if not selected_rows:
-            return (dbc.Alert("Select a log entry to edit.", color="warning", className="d-inline-block mb-0"),
-                    no_update, [], *keep_form, *keep_edit)
-        entry_id = selected_rows[0].get("Entry_ID")
-        match = LOG[LOG.Entry_ID == entry_id]
+        if not cruise_to_edit:
+            return (dbc.Alert("Choose a cruise to edit.", color="warning", className="d-inline-block mb-0"),
+                    no_update, no_update, *keep_form, *keep_edit)
+        match = cruise_entries(cruise_to_edit)
         if match.empty:
-            return (dbc.Alert("The selected entry was not found.", color="warning", className="d-inline-block mb-0"),
-                    no_update, [], *keep_form, *keep_edit)
-        row = match.iloc[0]
-        calendar = LOG.loc[LOG.Cruise_Number.eq(row.Cruise_Number), "Date"].dropna()
-        first = calendar.min() if not calendar.empty else row.Date
+            return (dbc.Alert("The selected cruise was not found.", color="warning", className="d-inline-block mb-0"),
+                    no_update, no_update, *keep_form, *keep_edit)
+        first = match.Date.min()
         date_value = first.strftime("%Y-%m-%d") if pd.notna(first) else None
-        day = (row.Date.normalize() - first.normalize()).days + 1 if pd.notna(row.Date) else 1
-        stop = {field: row[field] if pd.notna(row[field]) else None for field in ITINERARY_FIELDS[1:]}
+        header = match.iloc[0]
+        itinerary = [
+            itinerary_row(
+                index,
+                (row["Date"].normalize() - first.normalize()).days + 1 if pd.notna(row["Date"]) else None,
+                {field: field_text(row[field]) for field in ITINERARY_FIELDS[1:]},
+            )
+            for index, row in enumerate(match.to_dict("records"))
+        ]
         form_values = (
             date_value,
-            int(row.Cruise_Number) if pd.notna(row.Cruise_Number) else None,
-            row.Line if pd.notna(row.Line) else None,
-            row.Ship if pd.notna(row.Ship) else None,
-            row.Stateroom if pd.notna(row.Stateroom) else None,
-            row.With if pd.notna(row.With) else None,
-            [itinerary_row(0, day, stop)],
+            int(header.Cruise_Number),
+            *(field_text(header[field]) for field in SHARED_CRUISE_FIELDS),
+            itinerary,
         )
-        entry_number = selected_rows[0].get("Entry #", "")
-        return (dbc.Alert("Entry loaded into the form.", color="info", className="d-inline-block mb-0"),
-                no_update, no_update, *form_values, entry_id, "Update Entry",
-                f"Editing entry #{entry_number}. Saving updates this row.")
+        label = cruise_label(header.Cruise_Number, header.Ship)
+        editing = {"number": cruise_to_edit, "revision": cruise_revision(match)}
+        return (dbc.Alert(f"Loaded {len(itinerary):,} itinerary row(s).", color="info", className="d-inline-block mb-0"),
+                no_update, [], *form_values, editing, "Save Cruise Changes", f"Editing {label}")
     if ctx.triggered_id == "manage-cancel-edit":
         return (dbc.Alert("Edit canceled.", color="info", className="d-inline-block mb-0"),
                 no_update, [], *clear_form, *clear_edit)
@@ -1058,25 +1108,28 @@ def manage_log_entries(_save, _save_changes, _import, _remove, _edit_selected, _
 
     if ctx.triggered_id == "manage-save":
         if edits:
-            return (dbc.Alert("Save or discard the table edits before adding an entry.", color="warning", className="d-inline-block mb-0"),
+            return (dbc.Alert("Save or discard the table edits before saving the cruise.", color="warning", className="d-inline-block mb-0"),
                     no_update, no_update, *keep_form, *keep_edit)
         try:
+            previous = None
+            base = LOG
+            if editing_id:
+                previous = cruise_entries(editing_id["number"])
+                if previous.empty or cruise_revision(previous) != editing_id["revision"]:
+                    raise ValueError("This cruise changed after you opened it. Cancel and load it again before saving.")
+                base = LOG.loc[~LOG.Entry_ID.isin(previous.Entry_ID)]
+
             rows = make_itinerary_entries(
                 sail_date, cruise_number, line, ship, stateroom, people,
-                list(zip(days, arrives, departs, ports, notes, strict=True)), editing=bool(editing_id),
+                list(zip(days, arrives, departs, ports, notes, strict=True)), previous=previous,
             )
-            if editing_id:
-                if not LOG.Entry_ID.eq(editing_id).any():
-                    raise ValueError("The entry being edited no longer exists.")
-                rows[0]["Entry_ID"] = editing_id
-                base = LOG[LOG.Entry_ID.ne(editing_id)]
-                message = "Entry updated."
-            else:
-                existing = {log_entry_key(row) for row in LOG.to_dict("records")}
-                if any(log_entry_key(row) in existing for row in rows):
-                    raise ValueError("An itinerary row already exists in the log. Review the cruise before saving.")
-                base = LOG
-                message = f"Cruise saved with {len(rows):,} itinerary row(s)."
+            if editing_id and pd.to_numeric(base.Cruise_Number, errors="coerce").eq(rows[0]["Cruise_Number"]).any():
+                raise ValueError("That cruise number already belongs to another cruise.")
+            existing = {log_entry_key(row) for row in base.to_dict("records")}
+            if any(log_entry_key(row) in existing for row in rows):
+                raise ValueError("An itinerary row already exists in the log. Review the cruise before saving.")
+            message = (f"Cruise updated with {len(rows):,} itinerary row(s)." if editing_id
+                       else f"Cruise saved with {len(rows):,} itinerary row(s).")
             updated = pd.concat([base, pd.DataFrame(rows)], ignore_index=True)
             save_managed_log(updated)
             return (dbc.Alert(message, color="success", className="d-inline-block mb-0"),
